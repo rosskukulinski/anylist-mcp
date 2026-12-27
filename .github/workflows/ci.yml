@@ -23,3 +23,21 @@ jobs:
       - run: npm ci
       - run: node --check src/server.js
       - run: npm test
+        if: matrix.node-version != '24.x'
+      - run: npm run test:coverage
+        if: matrix.node-version == '24.x'
+      - name: Write coverage summary
+        if: matrix.node-version == '24.x'
+        run: |
+          {
+            echo '### Coverage'
+            echo '| File | Lines | Branches | Functions |'
+            echo '|---|---:|---:|---:|'
+            jq -r --arg root "$PWD/" 'to_entries[] | "| \(.key | ltrimstr($root)) | \(.value.lines.pct)% | \(.value.branches.pct)% | \(.value.functions.pct)% |"' coverage/coverage-summary.json
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: matrix.node-version == '24.x'
+        with:
+          name: coverage-summary
+          path: coverage/coverage-summary.json
+          if-no-files-found: error

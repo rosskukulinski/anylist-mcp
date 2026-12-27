@@ -63,3 +63,14 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 ---
 
 **These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
+
+## Setup and checks
+
+Run these in a fresh clone or worktree. Without the `anylist-js` submodule, `npm test` fails with `ERR_MODULE_NOT_FOUND`.
+
+```bash
+git submodule update --init
+npm ci
+npm test
+npm run test:coverage   # same tests, plus coverage for all of src/
+```
