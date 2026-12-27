@@ -147,7 +147,7 @@ npx @modelcontextprotocol/inspector node src/server.js
 ### Building the desktop extension
 
 ```bash
-npm run pack   # produces anylist-mcp.mcpb
+npm run pack   # produces anylist-mcp.mcpb; removes dev dependencies first (npm ci restores them)
 ```
 
 ---

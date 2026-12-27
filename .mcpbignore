@@ -7,3 +7,4 @@ test/
 test-anylist-client-unit.js
 API-DISCOVERY.md
 *.mcpb
+/coverage/

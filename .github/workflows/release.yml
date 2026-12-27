@@ -62,5 +62,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           npm install -g @anthropic-ai/mcpb
+          npm prune --omit=dev
           npx mcpb pack
           gh release upload "v${{ steps.version.outputs.version }}" anylist-mcp.mcpb --clobber
