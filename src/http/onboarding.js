@@ -51,6 +51,9 @@ router.post("/setup", async (req, res) => {
       req.session.setupError = `Could not connect to AnyList: ${err.message}`;
       return res.redirect("/setup");
     }
+  } finally {
+    // Close the AnyList websocket; it would otherwise reconnect forever.
+    await testClient.disconnect().catch(() => {}); // disconnect() logs its own errors
   }
 
   upsertAnyListCredentials(req.session.userId, {

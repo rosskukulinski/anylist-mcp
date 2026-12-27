@@ -149,11 +149,8 @@ export function register(server, getClient) {
             await client.addItemToCategory(itemName, category_name, {
               quantity: quantity || 1,
               notes: notes || null,
+              store: params.store_name || null,
             });
-            // addItemToCategory has no store parameter; apply it the same way addItem does.
-            if (params.store_name) {
-              await client.setItemStore(itemName, params.store_name);
-            }
             return textResponse(`Successfully added "${itemName}" to category "${category_name}" in list "${client.targetList.name}"`);
           }
           await client.addItem(itemName, quantity || 1, notes || null, params.category || "other", params.store_name || null);
