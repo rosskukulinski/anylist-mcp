@@ -52,6 +52,20 @@ async function readFromKeyring(field) {
 // Compact UUID without dashes, matching the format used by anylist-js's uuid module.
 const compactUuid = () => randomUUID().replace(/-/g, '');
 
+/**
+ * AnyList can answer a known client's first sync with every list under
+ * `modifiedLists` and none under `newLists`. anylist-js ignores a modified
+ * list it doesn't already have, which would leave the account with no lists.
+ */
+function acceptModifiedListsOnFirstSync(anylist) {
+  const state = anylist._userData;
+  const apply = state.applyShoppingLists.bind(state);
+  state.applyShoppingLists = response => apply(state.loadedOnce ? response : {
+    ...response,
+    newLists: [...response.newLists, ...response.modifiedLists],
+  });
+}
+
 class AnyListClient {
   /**
    * @param {{ username?: string, password?: string, defaultListName?: string }} [credentials]
@@ -105,6 +119,7 @@ class AnyListClient {
           // in the home directory, which HTTP-mode users would all share.
           userDataFile: null,
         });
+        acceptModifiedListsOnFirstSync(this.client);
 
         // Authenticate
         console.error(`Connecting to AnyList as ${username}...`);
@@ -116,17 +131,19 @@ class AnyListClient {
       // anylist-js's copy stale, and this downloads only what changed.
       await this.client.getLists();
 
-      // Find the target list
+      // Find the target list. On failure this.targetList is left alone: another
+      // call may still be using it.
       console.error(`Looking for list: "${targetListName}"`);
-      this.targetList = this.client.getListByName(targetListName);
+      const list = this.client.getListByName(targetListName);
 
-      if (!this.targetList) {
+      if (!list) {
         const error = new Error(`List "${targetListName}" not found. Available lists: ${this.getAvailableListNames().join(', ')}`);
         console.error(error.message);
         throw error;
       }
 
-      console.error(`Connected to list: "${this.targetList.name}"`);
+      this.targetList = list;
+      console.error(`Connected to list: "${list.name}"`);
 
       return true;
 
@@ -137,7 +154,6 @@ class AnyListClient {
       // re-authenticating and report every list as "not found" until the
       // process restarts. Drop it so the next call starts a clean login.
       // An empty list cache means the same thing even on an older client.
-      this.targetList = null;
       if (!this.client?.lists?.length) {
         this._resetClient();
       }
@@ -198,9 +214,13 @@ class AnyListClient {
       throw error;
     }
 
+    // Another call's connect() can replace this.targetList during any await.
+    const list = this.targetList;
+
     try {
       // First, check if item already exists
-      const existingItem = this.targetList.getItemByName(itemName);
+      const existingItem = list.getItemByName(itemName);
+      let item = existingItem;
 
       if (existingItem) {
         // Item exists - check if it's checked (completed)
@@ -238,7 +258,8 @@ class AnyListClient {
         }
 
         const newItem = this.client.createItem(itemOptions);
-        await this.targetList.addItem(newItem);
+        await list.addItem(newItem);
+        item = newItem;
 
         // Set quantity and notes after adding as separate field updates
         if (quantity !== 1 || notes !== null) {
@@ -255,7 +276,7 @@ class AnyListClient {
       }
 
       if (store) {
-        await this.setItemStore(itemName, store);
+        await this._setStore(list, item, store);
       }
 
     } catch (error) {
@@ -281,21 +302,31 @@ class AnyListClient {
    * @param {object} [opts]
    * @param {number} [opts.quantity=1]
    * @param {string|null} [opts.notes=null]
+   * @param {string|null} [opts.store=null]
    */
-  async addItemToCategory(itemName, categoryName, { quantity = 1, notes = null } = {}) {
+  async addItemToCategory(itemName, categoryName, { quantity = 1, notes = null, store = null } = {}) {
     if (!this.targetList) {
       throw new Error('Not connected to any list. Call connect() first.');
     }
+    // Another call's connect() can replace this.targetList during any await.
+    const list = this.targetList;
+    const item = await this._addItemToCategory(list, itemName, categoryName, { quantity, notes });
+    if (store) {
+      await this._setStore(list, item, store);
+    }
+    return item;
+  }
 
-    const found = this.targetList.findCategoryByName(categoryName);
+  async _addItemToCategory(list, itemName, categoryName, { quantity, notes }) {
+    const found = list.findCategoryByName(categoryName);
     if (!found) {
-      throw new Error(`Category "${categoryName}" not found in list "${this.targetList.name}". Use list_categories to see valid names.`);
+      throw new Error(`Category "${categoryName}" not found in list "${list.name}". Use list_categories to see valid names.`);
     }
     const { group, category } = found;
 
     // Compute the right matchId: copy from sibling, fall back to systemCategory, then slug-of-name.
     let matchId;
-    const sibling = this.targetList.items.find(i =>
+    const sibling = list.items.find(i =>
       (i.categoryAssignments || []).some(a => a.categoryId === category.identifier)
       && i._categoryMatchId
       && i._categoryMatchId !== 'other'
@@ -323,7 +354,7 @@ class AnyListClient {
       return item._categoryMatchId === matchId;
     };
 
-    const existingInCategory = this.targetList.items.find(
+    const existingInCategory = list.items.find(
       i => i.name === itemName && belongsToTarget(i)
     );
     if (existingInCategory) {
@@ -349,7 +380,7 @@ class AnyListClient {
       categoryId: category.identifier,
     }];
 
-    await this.targetList.addItem(newItem);
+    await list.addItem(newItem);
 
     if (quantity !== 1) {
       newItem.quantity = quantity;
@@ -550,13 +581,16 @@ class AnyListClient {
     if (!this.targetList) {
       throw new Error('Not connected to any list. Call connect() first.');
     }
-    const item = this.targetList.getItemByName(itemName);
+    // One list for the whole move: another call's connect() can replace
+    // this.targetList between the delete and the re-add, losing the item.
+    const list = this.targetList;
+    const item = list.getItemByName(itemName);
     if (!item) {
-      throw new Error(`Item "${itemName}" not found in list "${this.targetList.name}".`);
+      throw new Error(`Item "${itemName}" not found in list "${list.name}".`);
     }
-    const found = this.targetList.findCategoryByName(categoryName);
+    const found = list.findCategoryByName(categoryName);
     if (!found) {
-      throw new Error(`Category "${categoryName}" not found in list "${this.targetList.name}".`);
+      throw new Error(`Category "${categoryName}" not found in list "${list.name}".`);
     }
     const { category } = found;
 
@@ -578,7 +612,7 @@ class AnyListClient {
     // can warn the caller that they'll be lost.
     let lostFields = [];
     try {
-      const slist = this.client._userData.shoppingLists.get(this.targetList.identifier);
+      const slist = this.client._userData.shoppingLists.get(list.identifier);
       const raw = slist && (slist.items || []).find(i => i.identifier === item._identifier);
       if (raw) {
         if (raw.photoIds && raw.photoIds.length) lostFields.push(`${raw.photoIds.length} photo(s)`);
@@ -596,13 +630,13 @@ class AnyListClient {
       console.error(`(could not inspect raw item for warning: ${e.message})`);
     }
 
-    // Delete the item. Use the wrapper's deleteItem which calls
-    // targetList.removeItem (the permanent-delete handler, despite the name).
-    await this.deleteItem(itemName);
+    // Delete the item. List.removeItem is the permanent-delete handler,
+    // despite the name.
+    await list.removeItem(item);
 
-    // Re-add into the target category. addItemToCategory handles the
+    // Re-add into the target category. _addItemToCategory handles the
     // matchId computation (sibling-derived → systemCategory → slug fallback).
-    const newItem = await this.addItemToCategory(itemName, categoryName, {
+    const newItem = await this._addItemToCategory(list, itemName, categoryName, {
       quantity: preserved.quantity,
       notes: preserved.details,
     });
@@ -672,11 +706,15 @@ class AnyListClient {
     if (!item) {
       throw new Error(`Item "${itemName}" not found in list`);
     }
+    await this._setStore(this.targetList, item, storeName);
+  }
+
+  async _setStore(list, item, storeName) {
     let storeIds = [];
     if (storeName) {
-      const store = this.targetList.findStoreByName(storeName);
+      const store = list.findStoreByName(storeName);
       if (!store) {
-        const available = (this.targetList.stores || []).map(s => s.name).join(', ') || 'none';
+        const available = (list.stores || []).map(s => s.name).join(', ') || 'none';
         throw new Error(`Store "${storeName}" not found. Available stores: ${available}`);
       }
       storeIds = [store.identifier];

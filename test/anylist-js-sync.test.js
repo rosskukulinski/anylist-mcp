@@ -31,6 +31,7 @@ function account() {
       listResponses: [{
         listId: 'list1',
         isFullSync: true,
+        stores: [{ identifier: 'store1', listId: 'list1', name: 'Costco' }],
         categoryGroupResponses: [{
           categoryGroup: {
             identifier: 'group1',
@@ -58,9 +59,12 @@ function account() {
   };
 }
 
-/** Connect to a fake server. `server.data` is what the next sync returns. */
-async function connect() {
-  const server = { data: account(), posts: [] };
+/**
+ * Connect to a fake server. `server.data` is what the next sync returns, and
+ * `server.onWrite` runs while a write is in flight.
+ */
+async function connect(data = account()) {
+  const server = { data, posts: [], onWrite: null };
   mock.method(AnyList.prototype, 'login', async function () {
     this.uid = 'user1';
     this.client = {
@@ -69,6 +73,7 @@ async function connect() {
           return { statusCode: 200, body: new this.protobuf.PBUserDataResponse(server.data).toBuffer() };
         }
         server.posts.push({ url, body: body?.getBuffer().toString('latin1') });
+        await server.onWrite?.();
         return { statusCode: 200, body: Buffer.alloc(0) };
       },
     };
@@ -89,6 +94,69 @@ test('connect() to the same list picks up changes made elsewhere', async () => {
 
   await client.connect();
   assert.deepEqual((await client.getItems()).map(i => i.name), ['Milk', 'Eggs']);
+});
+
+test('a first sync that returns every list as modified still loads them', async () => {
+  const data = account();
+  const lists = data.shoppingListsResponse;
+  lists.modifiedLists = lists.newLists;
+  lists.newLists = [];
+
+  const { client } = await connect(data);
+  assert.deepEqual((await client.getItems()).map(i => [i.name, i.store]), [['Milk', 'Costco']]);
+  assert.deepEqual((await client.getCategoryGroups())[0].categories.map(c => c.name), ['Dairy', 'Aisle 5']);
+});
+
+// The fake server never returns items added by a write, so a connect() during
+// one always leaves client.targetList without the new item.
+test('overlapping addItem calls each set the store on their own item', async () => {
+  const { client, server } = await connect();
+  const add = async name => {
+    await client.connect();
+    await client.addItem(name, 1, null, 'other', 'Costco');
+  };
+  // Bread's connect() and add run while the request adding Eggs is in flight.
+  let bread;
+  server.onWrite = () => {
+    server.onWrite = null;
+    bread = add('Bread');
+    return bread;
+  };
+  await add('Eggs');
+  await bread;
+  assert.equal(server.posts.filter(p => p.body.includes('add-list-item-store-id')).length, 2);
+});
+
+test('addItemToCategory sets the store when another call connects meanwhile', async () => {
+  const { client, server } = await connect();
+  server.onWrite = () => client.connect();
+  const item = await client.addItemToCategory('Chips', 'Aisle 5', { store: 'Costco' });
+  assert.deepEqual(item.storeIds, ['store1']);
+  assert.match(server.posts.at(-1).body, /add-list-item-store-id/);
+});
+
+test('setItemCategory finishes on its own list when another call switches lists', async () => {
+  const data = account();
+  data.shoppingListsResponse.newLists.push({ identifier: 'list2', name: 'Hardware', items: [] });
+  const { client, server } = await connect(data);
+  server.onWrite = () => client.connect('Hardware');
+
+  await client.setItemCategory('Milk', 'Aisle 5');
+  assert.equal(server.posts.length, 2);
+  assert.match(server.posts[0].body, /remove-shopping-list-item/);
+  assert.match(server.posts[1].body, /add-shopping-list-item/);
+  assert.match(server.posts[1].body, /list1/);
+});
+
+test('a failed connect() leaves the list other calls are using', async () => {
+  const { client } = await connect();
+  const { post } = client.client.client;
+  client.client.client.post = async () => { throw new Error('offline'); };
+  await assert.rejects(client.connect(), /offline/);
+  assert.equal(client.targetList.name, LIST);
+  client.client.client.post = post;
+  await assert.rejects(client.connect('No Such List'), /not found/);
+  assert.equal(client.targetList.name, LIST);
 });
 
 test('getCategoryGroups returns the custom categories', async () => {
