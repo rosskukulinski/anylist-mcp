@@ -890,8 +890,9 @@ class AnyListClient {
       if (note) recipeObj.note = note;
       if (sourceName) recipeObj.sourceName = sourceName;
       if (sourceUrl) recipeObj.sourceUrl = sourceUrl;
-      if (prepTime) recipeObj.prepTime = prepTime;
-      if (cookTime) recipeObj.cookTime = cookTime;
+      // AnyList stores integers; the normalizer returns strings like "90 min"
+      if (prepTime) recipeObj.prepTime = parseInt(prepTime, 10);
+      if (cookTime) recipeObj.cookTime = parseInt(cookTime, 10);
       if (servings) recipeObj.servings = servings;
       if (preparationSteps.length > 0) recipeObj.preparationSteps = preparationSteps;
       if (ingredients.length > 0) {
