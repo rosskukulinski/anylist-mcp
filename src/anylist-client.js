@@ -1,5 +1,4 @@
 import AnyList from '../anylist-js/lib/index.js';
-import Item from '../anylist-js/lib/item.js';
 import { randomUUID } from 'crypto';
 import { normalizeRecipe } from './recipe-normalizer.js';
 
@@ -53,24 +52,6 @@ async function readFromKeyring(field) {
 // Compact UUID without dashes, matching the format used by anylist-js's uuid module.
 const compactUuid = () => randomUUID().replace(/-/g, '');
 
-// Patch Item._encode to not include 'quantity' field which doesn't exist in protobuf schema.
-// Includes categoryAssignments so update-list-item ops preserve custom-category membership.
-Item.prototype._encode = function() {
-  return new this._protobuf.ListItem({
-    identifier: this._identifier,
-    listId: this._listId,
-    name: this._name,
-    details: this._details,
-    checked: this._checked,
-    category: this._category,
-    userId: this._userId,
-    categoryMatchId: this._categoryMatchId,
-    categoryAssignments: this._categoryAssignments,
-    manualSortIndex: this._manualSortIndex,
-    storeIds: this._storeIds || [],
-  });
-};
-
 class AnyListClient {
   /**
    * @param {{ username?: string, password?: string, defaultListName?: string }} [credentials]
@@ -114,26 +95,26 @@ class AnyListClient {
       throw error;
     }
 
-    // If already connected to the same list, skip reconnection
-    if (this.client && this.targetList && this.targetList.name === targetListName) {
-      return true;
-    }
-
     try {
       // Create AnyList client if not already authenticated
       if (!this.client) {
         this.client = new AnyList({
           email: username,
-          password: password
+          password: password,
+          // Keep the account copy in memory. The default is one plaintext file
+          // in the home directory, which HTTP-mode users would all share.
+          userDataFile: null,
         });
 
         // Authenticate
         console.error(`Connecting to AnyList as ${username}...`);
         await this.client.login();
         console.error('Successfully authenticated with AnyList');
-
-        await this.client.getLists();
       }
+
+      // Rebuild lists on every call: AnyList's websocket pushes only mark
+      // anylist-js's copy stale, and this downloads only what changed.
+      await this.client.getLists();
 
       // Find the target list
       console.error(`Looking for list: "${targetListName}"`);
@@ -233,7 +214,7 @@ class AnyListClient {
           }
 
           console.error(`Unchecked existing item: ${existingItem.name}`);
-          existingItem.save();
+          await existingItem.save();
         } else {
 
           // Item already exists and is unchecked, no action needed
@@ -244,7 +225,7 @@ class AnyListClient {
           }
           // Category not used if item already has a category
 
-          existingItem.save();
+          await existingItem.save();
         }
       } else {
         // Item doesn't exist, create new one
@@ -259,7 +240,7 @@ class AnyListClient {
         const newItem = this.client.createItem(itemOptions);
         await this.targetList.addItem(newItem);
 
-        // Set quantity and notes after adding (can't be done via _encode)
+        // Set quantity and notes after adding as separate field updates
         if (quantity !== 1 || notes !== null) {
           if (quantity !== 1) {
             newItem.quantity = quantity;
@@ -540,9 +521,9 @@ class AnyListClient {
     const listId = this.targetList.identifier;
 
     // The remove-category POST returns 200 OK and we cannot trust it. AnyList
-    // is currently silently dropping these operations (see the KNOWN BUG block
-    // on List.removeCategory in anylist-js/lib/list.js for the empirical sweep
-    // of payload shapes we tried). Send the request, then re-fetch state from
+    // is currently silently dropping these operations (see
+    // docs/delete-category-investigation.md for the empirical sweep of
+    // payload shapes we tried). Send the request, then re-fetch state from
     // the server and confirm the category is actually gone before declaring
     // success. Throw a clear error if not, instead of reporting a false win.
     await this.targetList.removeCategory(categoryId);
@@ -555,7 +536,7 @@ class AnyListClient {
         if ((g.categories || []).some(c => c.identifier === categoryId)) {
           throw new Error(
             `AnyList returned 200 OK for the delete request but the category "${name}" is still present after a server refresh. ` +
-            `This is a known server-side limitation, see anylist-js/lib/list.js comment on removeCategory. ` +
+            `This is a known server-side limitation, see docs/delete-category-investigation.md. ` +
             `Until the correct API shape is reverse-engineered, custom categories cannot be deleted programmatically; ` +
             `they must be deleted in the AnyList iOS / web app instead.`
           );
@@ -597,8 +578,7 @@ class AnyListClient {
     // can warn the caller that they'll be lost.
     let lostFields = [];
     try {
-      const slr = this.client._userData && this.client._userData.shoppingListsResponse;
-      const slist = slr && (slr.newLists || []).find(l => l.identifier === this.targetList.identifier);
+      const slist = this.client._userData.shoppingLists.get(this.targetList.identifier);
       const raw = slist && (slist.items || []).find(i => i.identifier === item._identifier);
       if (raw) {
         if (raw.photoIds && raw.photoIds.length) lostFields.push(`${raw.photoIds.length} photo(s)`);
@@ -645,10 +625,10 @@ class AnyListClient {
       itemName,
       categoryName: category.name,
       droppedFields: lostFields,
-      // Quantity is omitted intentionally: the lib's patched _encode skips it
-      // because the modern protobuf uses quantityPb (a structured object) which
-      // neither this lib nor the existing add path supports. Same for any item
-      // added via shopping.add_item — not a regression introduced here.
+      // Quantity is omitted intentionally: it is re-sent as a
+      // set-list-item-quantity op, which doesn't populate the
+      // quantityPb.rawQuantity the AnyList apps display. Same for any item
+      // added via shopping.add_item.
       preservedFields: ['name', 'details', 'checked'],
     };
   }
@@ -740,7 +720,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const recipes = await this.client.getRecipes();
+      const recipes = await this.client.getRecipes(true);
       let results = recipes.map(r => ({
         identifier: r.identifier,
         name: r.name,
@@ -769,7 +749,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const recipes = await this.client.getRecipes();
+      const recipes = await this.client.getRecipes(true);
       const recipe = recipes.find(r => r.name && r.name.toLowerCase() === recipeName.toLowerCase());
       if (!recipe) {
         throw new Error(`Recipe "${recipeName}" not found`);
@@ -916,7 +896,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const recipes = await this.client.getRecipes();
+      const recipes = await this.client.getRecipes(true);
       const recipe = recipes.find(r => r.name && r.name.toLowerCase() === recipeName.toLowerCase());
       if (!recipe) {
         throw new Error(`Recipe "${recipeName}" not found`);
@@ -935,7 +915,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const events = await this.client.getMealPlanningCalendarEvents();
+      const events = await this.client.getMealPlanningCalendarEvents(true);
       return events.map(e => ({
         identifier: e.identifier,
         date: e.date instanceof Date ? e.date.toISOString().slice(0, 10) : String(e.date),
@@ -956,7 +936,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      await this.client.getMealPlanningCalendarEvents();
+      await this.client.getMealPlanningCalendarEvents(true);
       return (this.client.mealPlanningCalendarEventLabels || []).map(l => ({
         identifier: l.identifier,
         name: l.name,
@@ -992,7 +972,7 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const events = await this.client.getMealPlanningCalendarEvents();
+      const events = await this.client.getMealPlanningCalendarEvents(true);
       const event = events.find(e => e.identifier === eventId);
       if (!event) {
         throw new Error(`Meal plan event "${eventId}" not found`);
@@ -1051,9 +1031,8 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const userData = await this.client._getUserData(true);
-      const collections = userData.recipeDataResponse.recipeCollections || [];
-      const recipes = await this.client.getRecipes();
+      const collections = await this.client.getRecipeCollections(true);
+      const recipes = await this.client.getRecipes(true);
       return collections.map(c => ({
         identifier: c.identifier,
         name: c.name,
@@ -1075,13 +1054,13 @@ class AnyListClient {
     try {
       const recipeIds = [];
       if (recipeNames.length > 0) {
-        const recipes = await this.client.getRecipes();
+        const recipes = await this.client.getRecipes(true);
         for (const rName of recipeNames) {
           const r = recipes.find(r => r.name && r.name.toLowerCase() === rName.toLowerCase());
           if (r) recipeIds.push(r.identifier);
         }
       }
-      const collection = this.client.createRecipeCollection({ name, recipeIds });
+      const collection = await this.client.createRecipeCollection({ name, recipeIds });
       await collection.save();
       console.error(`Created recipe collection: ${name}`);
       return { identifier: collection.identifier, name: collection.name };
@@ -1095,11 +1074,9 @@ class AnyListClient {
       throw new Error('Not connected. Call connect() first.');
     }
     try {
-      const userData = await this.client._getUserData(true);
-      const collections = userData.recipeDataResponse.recipeCollections || [];
-      const raw = collections.find(c => c.name && c.name.toLowerCase() === name.toLowerCase());
-      if (!raw) throw new Error(`Recipe collection "${name}" not found`);
-      const collection = this.client.createRecipeCollection(raw);
+      const collections = await this.client.getRecipeCollections(true);
+      const collection = collections.find(c => c.name && c.name.toLowerCase() === name.toLowerCase());
+      if (!collection) throw new Error(`Recipe collection "${name}" not found`);
       await collection.delete();
       console.error(`Deleted recipe collection: ${name}`);
     } catch (error) {
