@@ -908,8 +908,13 @@ class AnyListClient {
       if (note) recipeObj.note = note;
       if (sourceName) recipeObj.sourceName = sourceName;
       if (sourceUrl) recipeObj.sourceUrl = sourceUrl;
-      if (prepTime) recipeObj.prepTime = prepTime;
-      if (cookTime) recipeObj.cookTime = cookTime;
+      // AnyList stores seconds; the normalizer returns strings like "90 min"
+      const toSeconds = (time) => {
+        const minutes = /^(\d+) min$/.exec(time)?.[1];
+        return minutes ? minutes * 60 : time;
+      };
+      if (prepTime) recipeObj.prepTime = toSeconds(prepTime);
+      if (cookTime) recipeObj.cookTime = toSeconds(cookTime);
       if (servings) recipeObj.servings = servings;
       if (preparationSteps.length > 0) recipeObj.preparationSteps = preparationSteps;
       if (ingredients.length > 0) {

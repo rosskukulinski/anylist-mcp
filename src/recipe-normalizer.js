@@ -57,8 +57,17 @@ async function fetchHtml(url) {
 }
 
 async function normalizeFromUrl(url) {
-  const html = await fetchHtml(url);
+  return parseRecipeHtml(await fetchHtml(url), url);
+}
 
+/**
+ * Extract a recipe from a page's HTML. Pure: does no network access.
+ * @param {string} html
+ * @param {string} url - Where the HTML came from; recorded as the recipe's source
+ * @returns {Object} Normalized recipe object
+ * @throws {Error} "Could not extract recipe from ..." if the page has no recognizable recipe
+ */
+export function parseRecipeHtml(html, url) {
   // 1. Try JSON-LD
   const jsonLd = extractJsonLd(html);
   if (jsonLd) {
@@ -75,6 +84,11 @@ async function normalizeFromUrl(url) {
   throw new Error(`Could not extract recipe from ${url}. No structured data or recognizable recipe pattern found.`);
 }
 
+function isSchemaRecipe(item) {
+  const type = item?.['@type'];
+  return type === 'Recipe' || (Array.isArray(type) && type.includes('Recipe'));
+}
+
 function extractJsonLd(html) {
   const scriptRegex = /<script[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   let match;
@@ -83,22 +97,16 @@ function extractJsonLd(html) {
       let data = JSON.parse(match[1].trim());
       // Handle @graph arrays
       if (data['@graph'] && Array.isArray(data['@graph'])) {
-        const recipe = data['@graph'].find(item =>
-          item['@type'] === 'Recipe' ||
-          (Array.isArray(item['@type']) && item['@type'].includes('Recipe'))
-        );
+        const recipe = data['@graph'].find(isSchemaRecipe);
         if (recipe) return recipe;
       }
       // Handle arrays
       if (Array.isArray(data)) {
-        const recipe = data.find(item =>
-          item['@type'] === 'Recipe' ||
-          (Array.isArray(item['@type']) && item['@type'].includes('Recipe'))
-        );
+        const recipe = data.find(isSchemaRecipe);
         if (recipe) return recipe;
       }
       // Direct recipe
-      if (data['@type'] === 'Recipe' || (Array.isArray(data['@type']) && data['@type'].includes('Recipe'))) {
+      if (isSchemaRecipe(data)) {
         return data;
       }
     } catch {
@@ -131,7 +139,11 @@ function parseSchemaRecipe(schema, sourceUrl) {
 function parseSchemaIngredients(recipeIngredient) {
   if (!recipeIngredient) return [];
   if (!Array.isArray(recipeIngredient)) recipeIngredient = [recipeIngredient];
-  return recipeIngredient.map(i => ({ rawIngredient: cleanText(String(i)) })).filter(i => i.rawIngredient);
+  return recipeIngredient.map(i => ({ rawIngredient: cleanText(i) })).filter(i => i.rawIngredient);
+}
+
+function stepText(step) {
+  return cleanText(typeof step === 'string' ? step : step?.text);
 }
 
 function parseSchemaSteps(instructions) {
@@ -143,20 +155,12 @@ function parseSchemaSteps(instructions) {
 
   const steps = [];
   for (const item of instructions) {
-    if (typeof item === 'string') {
-      steps.push(cleanText(item));
-    } else if (item.text) {
-      steps.push(cleanText(item.text));
-    } else if (item['@type'] === 'HowToSection' && Array.isArray(item.itemListElement)) {
-      for (const sub of item.itemListElement) {
-        if (typeof sub === 'string') steps.push(cleanText(sub));
-        else if (sub.text) steps.push(cleanText(sub.text));
-      }
-    } else if (item.itemListElement && Array.isArray(item.itemListElement)) {
-      for (const sub of item.itemListElement) {
-        if (typeof sub === 'string') steps.push(cleanText(sub));
-        else if (sub.text) steps.push(cleanText(sub.text));
-      }
+    const text = stepText(item);
+    if (text) {
+      steps.push(text);
+    } else if (Array.isArray(item?.itemListElement)) {
+      // HowToSection, ItemList, etc.
+      steps.push(...item.itemListElement.map(stepText));
     }
   }
   return steps.filter(Boolean);
@@ -164,18 +168,20 @@ function parseSchemaSteps(instructions) {
 
 function parseDuration(iso) {
   if (!iso || typeof iso !== 'string') return null;
-  const match = iso.match(/PT(?:(\d+)H)?(?:(\d+)M)?/i);
+  // Years and months have no fixed length, so they are only accepted when zero
+  const match = iso.match(/P(?=[\dT])(?:0+Y)?(?:0+M)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?/i);
   if (!match) return null;
-  const hours = parseInt(match[1] || '0', 10);
-  const minutes = parseInt(match[2] || '0', 10);
-  const total = hours * 60 + minutes;
+  const days = parseInt(match[1] || '0', 10);
+  const hours = parseInt(match[2] || '0', 10);
+  const minutes = parseInt(match[3] || '0', 10);
+  const total = (days * 24 + hours) * 60 + minutes;
   return total > 0 ? `${total} min` : null;
 }
 
 function parseServings(recipeYield) {
   if (!recipeYield) return null;
   if (Array.isArray(recipeYield)) recipeYield = recipeYield[0];
-  return cleanText(String(recipeYield)) || null;
+  return cleanText(recipeYield) || null;
 }
 
 // ===== Heuristic HTML Parsing =====
@@ -343,17 +349,16 @@ function normalizeFromObject(recipe) {
   let ingredients = [];
   if (Array.isArray(recipe.ingredients)) {
     ingredients = recipe.ingredients.map(i => {
-      if (typeof i === 'string') return { rawIngredient: cleanText(i) };
+      if (typeof i !== 'object' || i === null) return { rawIngredient: cleanText(i) };
       if (i.rawIngredient) return { rawIngredient: cleanText(i.rawIngredient) };
-      const parts = [i.quantity, i.name, i.note].filter(Boolean).map(String);
-      return { rawIngredient: cleanText(parts.join(' ')) };
+      return { rawIngredient: cleanText([i.quantity, i.name, i.note].filter(Boolean)) };
     }).filter(i => i.rawIngredient);
   }
 
   let preparationSteps = [];
   if (Array.isArray(recipe.preparationSteps || recipe.steps || recipe.instructions)) {
     preparationSteps = (recipe.preparationSteps || recipe.steps || recipe.instructions)
-      .map(s => cleanText(String(s)))
+      .map(s => cleanText(s))
       .filter(Boolean);
   }
 
@@ -364,29 +369,67 @@ function normalizeFromObject(recipe) {
     note: cleanText(recipe.note || recipe.description) || null,
     sourceName: cleanText(recipe.sourceName || recipe.source) || null,
     sourceUrl: recipe.sourceUrl || recipe.url || null,
-    prepTime: cleanText(String(recipe.prepTime || '')) || null,
-    cookTime: cleanText(String(recipe.cookTime || '')) || null,
-    servings: cleanText(String(recipe.servings || '')) || null,
+    prepTime: cleanText(recipe.prepTime || '') || null,
+    cookTime: cleanText(recipe.cookTime || '') || null,
+    servings: cleanText(recipe.servings || '') || null,
   };
 }
 
 // ===== Utilities =====
 
+// A tag, comment or doctype. A "<" followed by anything else is literal text ("temp < 5").
+const TAG = /<[a-z/!?][^>]*>/gi;
+
 function stripHtml(html) {
-  return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+  return html.replace(TAG, ' ').replace(/\s+/g, ' ');
 }
 
-function cleanText(text) {
-  if (!text) return '';
-  return text
+// Named entities likely to appear in recipes. Accented letters are handled in decodeEntity.
+const NAMED_ENTITIES = new Map(Object.entries({
+  lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ensp: ' ', emsp: ' ', thinsp: ' ',
+  frac12: '½', frac13: '⅓', frac23: '⅔', frac14: '¼', frac34: '¾', frac15: '⅕', frac25: '⅖',
+  frac35: '⅗', frac45: '⅘', frac16: '⅙', frac56: '⅚', frac18: '⅛', frac38: '⅜', frac58: '⅝', frac78: '⅞',
+  frasl: '⁄', times: '×', deg: '°', ordm: 'º', plusmn: '±', micro: 'µ',
+  ndash: '–', mdash: '—', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', laquo: '«', raquo: '»',
+  hellip: '…', bull: '•', middot: '·', copy: '©', reg: '®', trade: '™',
+  aelig: 'æ', AElig: 'Æ', oelig: 'œ', OElig: 'Œ', oslash: 'ø', Oslash: 'Ø', szlig: 'ß',
+}));
+
+const COMBINING_ACCENTS = {
+  grave: '\u0300', acute: '\u0301', circ: '\u0302', tilde: '\u0303', uml: '\u0308', ring: '\u030a', cedil: '\u0327',
+};
+
+// Browsers read &#128;-&#159; as Windows-1252, e.g. &#150; is an en dash
+const WINDOWS_1252 = '€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ';
+
+function decodeEntity(entity, body) {
+  if (body[0] === '#') {
+    const code = /^#x/i.test(body) ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+    if (code < 0x20) return ' ';
+    if (code >= 0x80 && code <= 0x9f) return WINDOWS_1252[code - 0x80];
+    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return ''; // not a character
+    return String.fromCodePoint(code);
+  }
+  if (NAMED_ENTITIES.has(body)) return NAMED_ENTITIES.get(body);
+  const accented = body.match(/^([A-Za-z])(grave|acute|circ|tilde|uml|ring|cedil)$/);
+  if (accented) {
+    const letter = (accented[1] + COMBINING_ACCENTS[accented[2]]).normalize('NFC');
+    if (letter.length === 1) return letter;
+  }
+  return entity;
+}
+
+// Pages can put any JSON value in any field: keep strings and numbers, join arrays of them, drop the rest.
+function toText(value) {
+  if (Array.isArray(value)) return value.filter(v => !Array.isArray(v)).map(toText).join(' ');
+  return typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+}
+
+function cleanText(value) {
+  return toText(value)
     .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&#\d+;/g, '')
-    .replace(/<[^>]+>/g, '')
+    .replace(/&(#\d+|#x[\da-f]+|[a-z]+\d*);/gi, decodeEntity)
+    .replace(TAG, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
