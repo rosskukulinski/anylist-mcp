@@ -7,3 +7,6 @@ test/
 test-anylist-client-unit.js
 API-DISCOVERY.md
 *.mcpb
+# Dev dependencies
+node_modules/fast-check/
+node_modules/pure-rand/
